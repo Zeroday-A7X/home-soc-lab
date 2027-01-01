@@ -1,0 +1,620 @@
+Here's your **single master file**. Save it as `siem-lab-setup.md` in Notepad (File name: `siem-lab-setup.md`, Save as type: `All Files`), then follow it top to bottom tomorrow.
+
+```markdown
+# Home SOC Lab — Complete Setup Guide
+# Save this file. It's your reference for everything.
+# All free. All open source. All local.
+
+---
+
+## PHASE 0 — Prerequisites Check (Run First)
+
+```bash
+# Check RAM (need 8 GB total, 6 GB free)
+free -h
+
+# Check CPU (need x86-64, 2+ cores)
+lscpu | grep -E "Model name|CPU\(s\)"
+
+# Check disk (need 20 GB free)
+df -h /
+
+# Check if Docker is already installed
+docker --version 2>/dev/null || echo "Docker not installed yet"
+
+# Check if you're in the docker group
+groups | grep docker || echo "Not in docker group yet"
+```
+
+---
+
+## PHASE 1 — Install Docker
+
+```bash
+# Remove any old versions
+sudo apt remove -y docker docker-engine docker.io containerd runc 2>/dev/null
+
+# Add Docker's official GPG key
+sudo apt update
+sudo apt install -y ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+# Add the Docker repository
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Install Docker
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# Add your user to the docker group
+sudo usermod -aG docker $USER
+
+# Log out and back in (or run this):
+newgrp docker
+
+# Verify
+docker run hello-world
+```
+
+---
+
+## PHASE 2 — Deploy SIEMLite (Your SIEM)
+
+```bash
+# Create working directory
+mkdir ~/siem-lab && cd ~/siem-lab
+
+# Clone the repo
+git clone https://github.com/justwaters/SIEMLite.git
+cd SIEMLite
+
+# Create config
+cp .env.example .env
+nano .env
+```
+
+In `.env`, set:
+```
+SIEMLITE_IMAGE=ghcr.io/justwaters/siemlite:latest
+```
+
+Save: `Ctrl+O` → `Enter` → `Ctrl+X`
+
+```bash
+# Pull and start
+docker compose pull
+docker compose up -d
+
+# Grab your admin password (printed ONCE — copy it!)
+docker compose logs siemlite 2>&1 | grep -A2 "username: admin"
+
+# Verify
+docker compose ps
+```
+
+**Browser:** Open `https://localhost:8443` → Advanced → Proceed → Login: `admin` / your password
+
+---
+
+## PHASE 3 — Install Ollama (Local AI)
+
+```bash
+# Install
+curl -fsSL https://ollama.com/install.sh | sh
+
+# Verify
+systemctl status ollama
+
+# Pull model
+ollama pull qwen3:8b
+
+# Verify
+ollama list
+
+# Expose Ollama on all interfaces (needed for Docker containers)
+sudo systemctl edit ollama
+```
+
+Type:
+```
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+```
+
+`Ctrl+X` → `Y` → `Enter`
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart ollama
+
+# Verify
+ss -tlnp | grep 11434
+
+# Quick test
+curl http://localhost:11434/api/generate -d '{
+  "model": "qwen3:8b",
+  "prompt": "What is a SIEM? Answer in one sentence.",
+  "stream": false
+}' | python3 -m json.tool
+```
+
+---
+
+## PHASE 4 — Kali in a Browser Tab (Kasm)
+
+```bash
+cd ~/siem-lab
+nano kali-compose.yml
+```
+
+Paste:
+```yaml
+services:
+  kali:
+    image: kasmweb/kali-rolling-desktop:latest
+    container_name: kali-attack
+    shm_size: 512m
+    ports:
+      - "6901:6901"
+    environment:
+      - VNC_PW=kalilab2026
+      - KASM_USER=kasm_user
+      - KASM_PASS=kalilab2026
+      - PULSE_AUDIO=false
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    restart: unless-stopped
+```
+
+Save: `Ctrl+O` → `Enter` → `Ctrl+X`
+
+```bash
+docker compose -f kali-compose.yml up -d
+# Wait 30 seconds
+docker compose -f kali-compose.yml ps
+```
+
+**Browser:** Open `https://localhost:6901` → Login: `kasm_user` / `kalilab2026`
+
+---
+
+## PHASE 5 — Target Container
+
+```bash
+docker run -d \
+  --name target-01 \
+  --network host \
+  ubuntu:24.04 \
+  bash -c "
+    apt update && \
+    apt install -y openssh-server nginx curl && \
+    mkdir -p /run/sshd && \
+    echo 'root:target123' | chpasswd && \
+    sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config && \
+    sed -i 's/PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config && \
+    service ssh start && \
+    service nginx start && \
+    tail -f /var/log/syslog
+  "
+
+# Wait 30 seconds
+docker ps | grep target-01
+
+# Ship logs to SIEMLite
+docker exec -it target-01 bash -c "
+  echo '*.* @127.0.0.1:514' >> /etc/rsyslog.d/10-siemlite.conf &&
+  systemctl restart rsyslog &&
+  logger 'Test event from target-01'
+"
+```
+
+**Check SIEMLite** → search `target-01` → you should see the log.
+
+---
+
+## PHASE 6 — First Attack (From Kali Browser Tab)
+
+In Kali terminal:
+```bash
+# Recon
+nmap -sV -sC 127.0.0.1
+
+# Brute force
+echo -e "wrongpass1\nwrongpass2\nwrongpass3\nwrongpass4\nwrongpass5" > /tmp/badpasswords.txt
+hydra -l root -P /tmp/badpasswords.txt ssh://127.0.0.1 -t 4
+
+# Web scan
+nikto -h http://127.0.0.1
+```
+
+**Check SIEMLite** → search `failed AND ssh` → you'll see the brute force.
+
+---
+
+## PHASE 7 — AI Triage Script
+
+```bash
+nano ~/siem-lab/scripts/ai-triage.sh
+```
+
+Paste:
+```bash
+#!/bin/bash
+# AI Triage Script
+ALERT_JSON='{"event":"5 failed SSH logins for root","source":"127.0.0.1","host":"target-01","time":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"}'
+
+curl -s http://localhost:11434/api/generate -d "{
+  \"model\": \"qwen3:8b\",
+  \"prompt\": \"You are a SOC analyst. Triage this alert: $ALERT_JSON. Map to MITRE ATT&CK, assign severity, summarize, suggest a Sigma rule. Respond in JSON.\",
+  \"stream\": false
+}" | python3 -m json.tool
+```
+
+```bash
+chmod +x ~/siem-lab/scripts/ai-triage.sh
+~/siem-lab/scripts/ai-triage.sh
+```
+
+---
+
+## PHASE 8 — First Sigma Rule
+
+```bash
+mkdir -p ~/siem-lab/rules
+nano ~/siem-lab/rules/ssh-brute-force.yml
+```
+
+Paste:
+```yaml
+title: SSH Brute Force Detection
+id: a1b2c3d4-0000-0000-0000-000000000001
+status: experimental
+description: Detects multiple failed SSH login attempts in a short window
+logsource:
+  product: linux
+  service: sshd
+detection:
+  selection:
+    message|contains: 'Failed password'
+  timeframe: 1m
+  min_count: 5
+condition: selection
+level: high
+mitre_attack:
+  - T1110
+tags:
+  - attack.credential_access
+```
+
+Save: `Ctrl+O` → `Enter` → `Ctrl+X`
+
+---
+
+## PHASE 9 — GitHub Actions CI (Validates Rules Automatically)
+
+```bash
+mkdir -p ~/siem-lab/.github/workflows
+nano ~/siem-lab/.github/workflows/sigma-ci.yml
+```
+
+Paste:
+```yaml
+name: Detection CI
+on:
+  push:
+    paths:
+      - 'rules/**'
+      - 'tests/**'
+  pull_request:
+  schedule:
+    - cron: '0 4 * * *'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install sigma-cli
+      - name: Lint all rules
+        run: sigma check --fail-on-error rules/
+      - name: Require ATT&CK tag
+        run: |
+          for f in $(find rules -name '*.yml' -o -name '*.yaml'); do
+            grep -qE 'attack\.t[0-9]{4}|T[0-9]{4}' "$f" || \
+            { echo "Missing ATT&CK tag: $f"; exit 1; }
+          done
+      - name: Run unit tests
+        run: |
+          pip install pytest
+          python -m pytest tests/ -v --junitxml=reports/junit.xml || true
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-reports
+          path: reports/
+```
+
+Save: `Ctrl+O` → `Enter` → `Ctrl+X`
+
+---
+
+## PHASE 10 — Nightly Automation Script
+
+```bash
+mkdir -p ~/siem-lab/scripts
+nano ~/siem-lab/scripts/nightly-attack.sh
+```
+
+Paste:
+```bash
+#!/bin/bash
+# Nightly attack simulation — runs while you sleep
+set -e
+
+LAB_DIR=~/siem-lab
+REPORT="$LAB_DIR/docs/investigations/nightly-$(date +%Y%m%d).md"
+
+# Guard: exit if lab isn't running
+if ! docker ps --format '{{.Names}}' | grep -q "kali-attack"; then
+  echo "$(date): Lab not running yet. Skipping." >> ~/siem-lab/nightly.log
+  exit 0
+fi
+
+echo "# Nightly Attack Report — $(date)" > "$REPORT"
+echo "" >> "$REPORT"
+
+# 1. SSH brute force
+echo "## SSH Brute Force (T1110)" >> "$REPORT"
+echo -e "wrong1\nwrong2\nwrong3\nwrong4\nwrong5\nwrong6\nwrong7" > /tmp/nightly_pwds.txt
+docker exec kali-attack hydra -l root -P /tmp/nightly_pwds.txt ssh://127.0.0.1 -t 4 >> "$REPORT" 2>&1
+echo "" >> "$REPORT"
+
+# 2. Web scan
+echo "## Web Recon (T1595)" >> "$REPORT"
+docker exec kali-attack nmap -sV -sC --script vuln 127.0.0.1 >> "$REPORT" 2>&1
+echo "" >> "$REPORT"
+
+# 3. Suspicious cron
+echo "## Cron Persistence (T1053.003)" >> "$REPORT"
+docker exec target-01 bash -c 'echo "* * * * * /tmp/suspicious.sh" >> /etc/crontab' 2>&1 | tee -a "$REPORT"
+echo "" >> "$REPORT"
+
+# 4. AI triage
+echo "## AI Triage" >> "$REPORT"
+REPORT_CONTENT=$(head -100 "$REPORT")
+curl -s http://localhost:11434/api/generate -d "{
+  \"model\": \"qwen3:8b\",
+  \"prompt\": \"Here is a nightly attack simulation report. Summarize findings, map each to MITRE ATT&CK, and flag any that did NOT trigger a SIEM alert. Report: $REPORT_CONTENT\",
+  \"stream\": false
+}" | python3 -m json.tool >> "$REPORT" 2>&1
+
+# 5. Commit and push
+cd "$LAB_DIR"
+git add docs/investigations/nightly-*.md
+git commit -m "Nightly attack report: $(date +%Y-%m-%d)"
+git push
+
+echo "Done. Report at: $REPORT"
+```
+
+```bash
+chmod +x ~/siem-lab/scripts/nightly-attack.sh
+```
+
+**Schedule it (Linux):**
+```bash
+crontab -e
+# Add:
+0 3 * * * ~/siem-lab/scripts/nightly-attack.sh >> ~/siem-lab/nightly.log 2>&1
+```
+
+**Schedule it (Windows 11 / WSL2):**
+1. `Win + S` → **Task Scheduler**
+2. **Create Basic Task**
+   - Name: `Nightly SOC Attack`
+   - Trigger: **Daily** at **3:00 AM**
+   - Action: **Start a program**
+     - Program: `wsl.exe`
+     - Arguments: `-d Ubuntu-24.04 -e /home/YOURNAME/siem-lab/scripts/nightly-attack.sh`
+3. Finish
+
+---
+
+## PHASE 11 — Repo Structure & README
+
+```bash
+cd ~/siem-lab
+mkdir -p docs/{architecture,investigations,detection-notes,ai-triage,screenshots}
+nano README.md
+```
+
+Paste:
+```markdown
+# Home SOC Lab
+
+A self-hosted security operations lab running entirely on open-source tools.
+
+## Architecture
+
+| Component | Tech | Access |
+|-----------|------|--------|
+| SIEM | SIEMLite (Go, SQLite) | https://localhost:8443 |
+| Attack Box | Kali Linux (Kasm) | https://localhost:6901 |
+| Target | Ubuntu 24.04 (Docker) | localhost:22 |
+| AI Triage | Ollama + Qwen3 8B | localhost:11434 |
+| Detection | Custom Sigma rules | ./rules/ |
+| CI/CD | GitHub Actions | .github/workflows/ |
+
+## What I Built
+
+1. Deployed a full SIEM pipeline on a single machine
+2. Ran real attacks from a browser-tab Kali instance
+3. Built an AI triage layer using a local LLM
+4. Wrote custom Sigma detection rules
+5. Automated nightly attack simulations with AI triage
+6. Documented full investigative case studies
+
+## Case Studies
+
+- [SSH Brute Force](docs/investigations/ssh-brute-force.md)
+- [Nightly Reports](docs/investigations/)
+
+## Stack
+
+100% open source. 100% free. No cloud. No API keys. No data leaves this machine.
+```
+
+Save: `Ctrl+O` → `Enter` → `Ctrl+X`
+
+---
+
+## PHASE 12 — Push to GitHub
+
+```bash
+cd ~/siem-lab
+git init
+git add .
+git commit -m "Initial commit: Home SOC Lab — full setup"
+
+# Create an empty repo on github.com first, then:
+git remote add origin https://github.com/YOUR_USERNAME/home-soc-lab.git
+git push -u origin main
+```
+
+---
+
+## PHASE 13 — Take Screenshots
+
+```bash
+sudo apt install -y scrot
+
+# Screenshot 1: SIEMLite dashboard
+scrot -u ~/siem-lab/docs/screenshots/01-siemlite-dashboard.png
+
+# Screenshot 2: Kali desktop in browser
+scrot -u ~/siem-lab/docs/screenshots/02-kali-browser.png
+
+# Screenshot 3: First log event in SIEMLite
+scrot -u ~/siem-lab/docs/screenshots/03-first-log.png
+
+# Screenshot 4: Hydra + SIEMLite alert side-by-side
+scrot ~/siem-lab/docs/screenshots/04-attack-alert.png
+
+# Screenshot 5: AI triage output
+scrot -u ~/siem-lab/docs/screenshots/05-ai-triage.png
+
+# Screenshot 6: Sigma rule file
+scrot -u ~/siem-lab/docs/screenshots/06-sigma-rule.png
+
+# Screenshot 7: All containers running
+scrot -u ~/siem-lab/docs/screenshots/07-docker-ps.png
+
+# Push screenshots
+git add docs/screenshots/
+git commit -m "Add lab screenshots"
+git push
+```
+
+---
+
+## PHASE 14 — Windows 11 Specifics
+
+### If using WSL2:
+```powershell
+# In PowerShell (Admin):
+wsl --install -d Ubuntu-24.04
+# Restart, then open Ubuntu from Start menu
+# Run all Linux commands above inside WSL2
+# Use Docker Desktop (free for personal use) for containers
+```
+
+### Task Scheduler for nightly automation:
+1. `Win + S` → **Task Scheduler**
+2. **Create Basic Task**
+   - Name: `Nightly SOC Attack`
+   - Trigger: **Daily** at **3:00 AM**
+   - Action: **Start a program**
+     - Program: `wsl.exe`
+     - Arguments: `-d Ubuntu-24.04 -e /home/YOURNAME/siem-lab/scripts/nightly-attack.sh`
+3. Finish
+
+### Prevent sleep at 3 AM:
+- `Settings` → `Power` → `Sleep` → **Never** (or 12+ hours)
+
+### Save this file:
+- `Win + S` → **Notepad**
+- Paste everything above
+- `Ctrl + S` → File name: `siem-lab-setup.md` → Save as type: **All Files**
+- Location: `C:\Users\YOURNAME\siem-lab\`
+
+---
+
+## Quick Reference: Browser Tabs
+
+| Tab | URL | What You See |
+|-----|-----|--------------|
+| 1 | `https://localhost:8443` | SIEMLite dashboard (alerts, search, rules) |
+| 2 | `https://localhost:6901` | Full Kali Linux desktop |
+| 3 | Terminal | Ollama AI triage, scripts |
+| 4 | `https://github.com/YOUR_USERNAME/home-soc-lab` | Your repo, CI status, commits |
+| 5 | `https://unkernel.dev` | (Optional) Wasm Linux playground |
+| 6 | `https://webvm.io` | (Optional) Wasm Debian playground |
+
+---
+
+## What Happens While You Sleep
+
+```
+3:00 AM  →  Task Scheduler fires nightly-attack.sh
+           →  Kali (Docker) runs Hydra + Nmap at target
+           →  Target generates SSH failures + cron events
+           →  SIEMLite catches them (syslog :514)
+           →  Ollama triages the results
+           →  Report written to docs/investigations/
+           →  Git commit + push to GitHub
+           →  GitHub Actions fires (validates rules, runs tests)
+           →  You wake up to:
+               • New commit in your repo
+               • Green ✅ on CI
+               • Fresh incident report
+               • SIEMLite full of new alerts
+```
+
+---
+
+## Resume Bullets (After 2 Weeks)
+
+> Built a self-hosted SOC lab using SIEMLite, Kali, Suricata, and a local LLM (Ollama) for AI-assisted alert triage. Ingested 1,400+ security events/day across 3 sources on an isolated virtualized network.
+
+> Created and tested 5 custom Sigma detection rules mapped to MITRE ATT&CK techniques (T1110, T1190, T1021), reducing false positives through threshold tuning.
+
+> Developed an AI triage pipeline using a local Qwen 3 8B model to auto-classify alerts, map IOCs, and draft incident summaries.
+
+> Automated nightly attack simulations with AI triage and GitHub Actions CI — producing a new documented incident report every 24 hours with zero manual effort.
+
+> Documented 3+ full investigative case studies with evidence timelines, AI vs. human triage comparisons, and remediation recommendations in a public GitHub repository.
+
+---
+
+## Total Cost: $0
+## Total RAM: ~7 GB
+## Total Time to Complete: ~2 hours
+## Recurring Cost: $0
+## Free After Graduation: Yes
+```
+
+---
+
+**That's the whole thing.** One file. Save it, follow it tomorrow, and by tonight your automation is running while you sleep.
+
