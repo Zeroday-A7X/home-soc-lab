@@ -1,0 +1,17 @@
+services:
+  kali:
+    image: kasmweb/kali-rolling-desktop:1.19.0-rolling-daily
+    container_name: kali-attack
+    shm_size: 512m
+    ports:
+      - "6901:6901"
+    environment:
+      - VNC_PW=-!1TheBlackenedSalmon.1
+      - KASM_USER=kasm_user
+      - KASM_PASS=-!1TheBlackenedSalmon.1
+      - PULSE_AUDIO=false
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    restart: unless-stopped
