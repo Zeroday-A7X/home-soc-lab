@@ -1,0 +1,18 @@
+title: SSH Brute Force Detection
+id: a1b2c3d4-0000-0000-0000-000000000001
+status: experimental
+description: Detects multiple failed SSH login attempts in a short window
+logsource:
+  product: linux
+  service: sshd
+detection:
+  selection:
+    message|contains: 'Failed password'
+  timeframe: 1m
+  min_count: 5
+condition: selection
+level: high
+mitre_attack:
+  - T1110
+tags:
+  - attack.credential_access   
